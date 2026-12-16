@@ -856,11 +856,9 @@ async fn connect_websocket_via_http_proxy(
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
     );
     if !proxy.username().is_empty() {
-        let creds = format!(
-            "{}:{}",
-            proxy.username(),
-            proxy.password().unwrap_or_default()
-        );
+        let user = percent_decode_str(proxy.username());
+        let pass = percent_decode_str(proxy.password().unwrap_or_default());
+        let creds = format!("{user}:{pass}");
         connect_req.push_str(&format!(
             "Proxy-Authorization: Basic {}\r\n",
             encode_basic_auth(creds.as_bytes())
@@ -884,9 +882,17 @@ async fn connect_websocket_via_http_proxy(
             break;
         }
     }
+    if !resp.ends_with(b"\r\n\r\n") {
+        return Err(IoError::new(
+            ErrorKind::InvalidData,
+            "VPN gateway proxy CONNECT response headers exceeded 8192 bytes",
+        ));
+    }
     let header_str = String::from_utf8_lossy(&resp);
     let first_line = header_str.lines().next().unwrap_or_default();
-    if !first_line.contains(" 200") {
+    let status_ok = first_line.starts_with("HTTP/")
+        && first_line.split_whitespace().nth(1) == Some("200");
+    if !status_ok {
         return Err(IoError::new(
             ErrorKind::PermissionDenied,
             format!("VPN gateway proxy rejected CONNECT ({first_line})"),
@@ -896,6 +902,28 @@ async fn connect_websocket_via_http_proxy(
     client_async_tls_with_config(request, tcp, Some(websocket_config), None)
         .await
         .map_err(|err| IoError::other(format!("failed to connect via VPN gateway proxy: {err}")))
+}
+
+fn percent_decode_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn encode_basic_auth(input: &[u8]) -> String {

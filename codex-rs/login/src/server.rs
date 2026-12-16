@@ -206,7 +206,11 @@ pub fn run_login_server(opts: ServerOptions) -> io::Result<LoginServer> {
     )?;
 
     if opts.open_browser {
-        let _ = crate::clean_browser::open_clean_login_browser(&auth_url);
+        if let Err(err) = crate::clean_browser::open_clean_login_browser(&auth_url) {
+            if codex_http_client::is_session_vpn_enabled() {
+                return Err(err);
+            }
+        }
     }
 
     // Map blocking reads from server.recv() to an async channel.

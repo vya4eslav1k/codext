@@ -45,9 +45,11 @@ const DEFAULT_GATEWAY_PORT: u16 = 17890;
 static LOCAL_GENERATION_BUMP: AtomicU64 = AtomicU64::new(0);
 
 /// Increments the in-process generation counter so every `RouteAwareClientPool`
-/// drops pooled HTTP connections immediately (e.g. after `account/reload`).
+/// drops pooled HTTP connections and clears Cloudflare infrastructure cookies
+/// immediately (e.g. after `account/reload`).
 pub fn bump_session_vpn_generation() {
     LOCAL_GENERATION_BUMP.fetch_add(1, Ordering::AcqRel);
+    crate::chatgpt_cloudflare_cookies::clear_shared_cloudflare_cookies();
 }
 
 #[derive(Debug, Deserialize)]
@@ -402,6 +404,43 @@ pub fn enforce_session_vpn_route(request_url: &str) -> io::Result<Option<Outboun
     }
 }
 
+/// Non-blocking async wrapper around [`enforce_session_vpn_route`] that returns BOTH the
+/// enforced route and the effective VPN generation atomically from a single blocking task
+/// (no TOCTOU between generation check and route enforcement, and no fs I/O on Tokio workers).
+pub async fn enforce_session_vpn_route_with_generation_async(
+    request_url: String,
+) -> io::Result<(Option<OutboundProxyRoute>, u64)> {
+    let local_bump = LOCAL_GENERATION_BUMP.load(Ordering::Acquire);
+    if is_loopback_destination(&request_url) || !is_session_vpn_enabled() {
+        return Ok((None, local_bump.wrapping_shl(32)));
+    }
+    tokio::task::spawn_blocking(move || {
+        let local = LOCAL_GENERATION_BUMP.load(Ordering::Acquire);
+        let Some(codex_home) = resolve_codex_home() else {
+            return Ok((None, local.wrapping_shl(32)));
+        };
+        match evaluate_session_vpn_for_home(&codex_home, true) {
+            SessionVpnDecision::Disabled => Ok((None, local.wrapping_shl(32))),
+            SessionVpnDecision::EnforceGateway {
+                proxy_url,
+                generation,
+            } => Ok((
+                Some(OutboundProxyRoute::Proxy {
+                    url: proxy_url,
+                    no_proxy: None,
+                }),
+                generation.wrapping_add(local.wrapping_shl(32)),
+            )),
+            SessionVpnDecision::Blocked { reason } => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Hermetic VPN isolation blocked request: {reason}"),
+            )),
+        }
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
 /// Non-blocking async wrapper around [`enforce_session_vpn_route`] so file I/O
 /// and the loopback TCP liveness check never stall Tokio worker threads.
 pub async fn enforce_session_vpn_route_async(
@@ -441,13 +480,35 @@ fn read_live_auth_identity(codex_home: &Path) -> LiveAuthIdentity {
     let auth_path = codex_home.join("auth.json");
     let raw = match fs::read_to_string(&auth_path) {
         Ok(raw) => raw,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return LiveAuthIdentity::Missing,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Ok(env_key) = std::env::var("OPENAI_API_KEY") {
+                let trimmed = env_key.trim();
+                if !trimmed.is_empty() {
+                    let mut hasher = Sha256::new();
+                    hasher.update(trimmed.as_bytes());
+                    return LiveAuthIdentity::ApiKeySha256(format!("{:x}", hasher.finalize()));
+                }
+            }
+            return LiveAuthIdentity::Missing;
+        }
         Err(err) => return LiveAuthIdentity::Invalid(format!("failed to read auth.json: {err}")),
     };
     let val: serde_json::Value = match serde_json::from_str(&raw) {
         Ok(v) => v,
         Err(err) => return LiveAuthIdentity::Invalid(format!("invalid auth.json JSON: {err}")),
     };
+
+    // Match `codex-auth/src/auth/auth.zig` precedence: check OPENAI_API_KEY first when present.
+    if let Some(api_key) = val
+        .get("OPENAI_API_KEY")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut hasher = Sha256::new();
+        hasher.update(api_key.as_bytes());
+        return LiveAuthIdentity::ApiKeySha256(format!("{:x}", hasher.finalize()));
+    }
 
     if let Some(tokens) = val.get("tokens").and_then(|v| v.as_object())
         && let Some(id_token) = tokens
@@ -500,17 +561,6 @@ fn read_live_auth_identity(codex_home: &Path) -> LiveAuthIdentity {
             return LiveAuthIdentity::Invalid("missing account_id in auth.json".to_string());
         };
         return LiveAuthIdentity::ChatGpt(format!("{user_id}::{account_id}"));
-    }
-
-    if let Some(api_key) = val
-        .get("OPENAI_API_KEY")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let mut hasher = Sha256::new();
-        hasher.update(api_key.as_bytes());
-        return LiveAuthIdentity::ApiKeySha256(format!("{:x}", hasher.finalize()));
     }
 
     LiveAuthIdentity::Invalid("unrecognized auth.json structure".to_string())

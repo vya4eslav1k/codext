@@ -26,6 +26,7 @@ enum BrowserKind {
     Custom,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -97,11 +98,73 @@ fn detect_browser() -> Option<(PathBuf, BrowserKind)> {
     None
 }
 
+fn validate_loopback_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h" | "socks") {
+        return None;
+    }
+    let is_loopback = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !is_loopback || parsed.port().is_none() {
+        return None;
+    }
+    // Strip any embedded credentials so secrets never appear in browser argv / `ps`.
+    let mut sanitized = parsed;
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    Some(sanitized.to_string().trim_end_matches('/').to_string())
+}
+
 fn resolve_session_proxy_url() -> io::Result<Option<String>> {
-    // 1. Prefer explicit login / pinned proxy injected by `codex-auth login` or `codex-auth exec`.
+    // 1. Always honor explicit validated loopback login proxy injected by `codex-auth login`.
+    for key in [LOGIN_PROXY_ENV, PINNED_PROXY_ENV] {
+        if let Ok(val) = std::env::var(key)
+            && let Some(clean_loopback) = validate_loopback_proxy_url(&val)
+        {
+            return Ok(Some(clean_loopback));
+        }
+    }
+
+    // 2. When VPN isolation is enabled, NEVER allow ambient HTTP_PROXY/HTTPS_PROXY env vars
+    // to bypass strict gateway validation!
+    if codex_http_client::is_session_vpn_enabled() {
+        let Some(codex_home) = codex_http_client::resolve_codex_home() else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Hermetic VPN isolation is enabled but CODEX_HOME could not be resolved",
+            ));
+        };
+        match codex_http_client::evaluate_session_vpn_for_home(&codex_home, true) {
+            SessionVpnDecision::EnforceGateway { proxy_url, .. } => {
+                let sanitized = validate_loopback_proxy_url(&proxy_url).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Hermetic VPN gateway proxy URL is not a valid loopback endpoint",
+                    )
+                })?;
+                return Ok(Some(sanitized));
+            }
+            SessionVpnDecision::Blocked { reason } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Hermetic VPN isolation blocked browser launch: {reason}"),
+                ));
+            }
+            SessionVpnDecision::Disabled => {}
+        }
+    }
+
+    // 3. Only when VPN isolation is NOT enabled, honor ambient proxy env vars if present.
     for key in [
-        LOGIN_PROXY_ENV,
-        PINNED_PROXY_ENV,
         "HTTPS_PROXY",
         "https_proxy",
         "HTTP_PROXY",
@@ -117,26 +180,6 @@ fn resolve_session_proxy_url() -> io::Result<Option<String>> {
         }
     }
 
-    // 2. Otherwise, if VPN isolation is configured, validate and require the active gateway.
-    if codex_http_client::is_session_vpn_enabled() {
-        let Some(codex_home) = codex_http_client::resolve_codex_home() else {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Hermetic VPN isolation is enabled but CODEX_HOME could not be resolved",
-            ));
-        };
-        match codex_http_client::evaluate_session_vpn_for_home(&codex_home, true) {
-            SessionVpnDecision::EnforceGateway { proxy_url, .. } => return Ok(Some(proxy_url)),
-            SessionVpnDecision::Blocked { reason } => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Hermetic VPN isolation blocked browser launch: {reason}"),
-                ));
-            }
-            SessionVpnDecision::Disabled => {}
-        }
-    }
-
     Ok(None)
 }
 
@@ -146,6 +189,30 @@ fn clean_browser_disabled_by_env() -> bool {
         .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "no"))
 }
 
+fn sweep_stale_browser_profiles(base: &Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let cutoff = SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(2 * 60 * 60))
+        .unwrap_or(UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("codext-clean-browser-") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_dir()
+            && meta.modified().is_ok_and(|m| m < cutoff)
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn create_private_profile_dir() -> io::Result<PathBuf> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -153,8 +220,27 @@ fn create_private_profile_dir() -> io::Result<PathBuf> {
         .unwrap_or(0);
     let base = codex_http_client::resolve_codex_home()
         .map(|home| home.join("vpn-runtime"))
-        .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+        .filter(|dir| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                if !dir.exists() {
+                    std::fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(dir)
+                        .is_ok()
+                } else {
+                    true
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(dir).is_ok()
+            }
+        })
         .unwrap_or_else(std::env::temp_dir);
+    sweep_stale_browser_profiles(&base);
     let profile_dir = base.join(format!("codext-clean-browser-{}-{stamp}", std::process::id()));
 
     #[cfg(unix)]
@@ -202,8 +288,6 @@ pub fn open_clean_login_browser(url: &str) -> io::Result<()> {
         return webbrowser::open(url);
     };
 
-    let profile_dir = create_private_profile_dir()?;
-
     let mut cmd = Command::new(&browser_path);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -238,6 +322,7 @@ pub fn open_clean_login_browser(url: &str) -> io::Result<()> {
 
     match kind {
         BrowserKind::Chromium => {
+            let profile_dir = create_private_profile_dir()?;
             cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
                 .arg("--incognito")
                 .arg("--new-window")
@@ -248,20 +333,33 @@ pub fn open_clean_login_browser(url: &str) -> io::Result<()> {
                 .arg("--media-cache-size=1");
             if let Some(ref proxy) = proxy_url {
                 cmd.arg(format!("--proxy-server={proxy}"))
-                    .arg("--proxy-bypass-list=localhost;127.0.0.1;[::1]");
+                    .arg("--proxy-bypass-list=localhost;127.0.0.1;[::1]")
+                    .arg("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1")
+                    .arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
             }
             cmd.arg(url);
         }
         BrowserKind::Firefox => {
+            let profile_dir = create_private_profile_dir()?;
             let mut prefs = String::from(
                 "user_pref(\"browser.cache.disk.enable\", false);\n\
                  user_pref(\"browser.cache.memory.enable\", false);\n\
                  user_pref(\"browser.privatebrowsing.autostart\", true);\n",
             );
-            if let Some(ref proxy) = proxy_url
-                && let Ok(parsed) = url::Url::parse(proxy)
-                && let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default())
-            {
+            if let Some(ref proxy) = proxy_url {
+                let parsed = url::Url::parse(proxy).map_err(|err| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid VPN proxy URL for Firefox login: {err}"),
+                    )
+                })?;
+                let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default())
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "VPN proxy URL for Firefox login is missing host or port",
+                    ));
+                };
                 let scheme = parsed.scheme();
                 if scheme == "socks5" || scheme == "socks5h" || scheme == "socks" {
                     prefs.push_str(&format!(
@@ -270,7 +368,9 @@ pub fn open_clean_login_browser(url: &str) -> io::Result<()> {
                          user_pref(\"network.proxy.socks_port\", {port});\n\
                          user_pref(\"network.proxy.socks_version\", 5);\n\
                          user_pref(\"network.proxy.socks_remote_dns\", true);\n\
-                         user_pref(\"network.proxy.no_proxies_on\", \"localhost, 127.0.0.1, ::1\");\n"
+                         user_pref(\"network.proxy.no_proxies_on\", \"localhost, 127.0.0.1, ::1\");\n\
+                         user_pref(\"network.trr.mode\", 5);\n\
+                         user_pref(\"media.peerconnection.enabled\", false);\n"
                     ));
                 } else {
                     prefs.push_str(&format!(
@@ -279,7 +379,9 @@ pub fn open_clean_login_browser(url: &str) -> io::Result<()> {
                          user_pref(\"network.proxy.http_port\", {port});\n\
                          user_pref(\"network.proxy.ssl\", \"{host}\");\n\
                          user_pref(\"network.proxy.ssl_port\", {port});\n\
-                         user_pref(\"network.proxy.no_proxies_on\", \"localhost, 127.0.0.1, ::1\");\n"
+                         user_pref(\"network.proxy.no_proxies_on\", \"localhost, 127.0.0.1, ::1\");\n\
+                         user_pref(\"network.trr.mode\", 5);\n\
+                         user_pref(\"media.peerconnection.enabled\", false);\n"
                     ));
                 }
             }
@@ -291,9 +393,34 @@ pub fn open_clean_login_browser(url: &str) -> io::Result<()> {
                 .arg(url);
         }
         BrowserKind::Custom => {
+            if vpn_enabled {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "custom browser binary cannot guarantee proxy isolation while strict VPN isolation is enabled; use Chromium or Firefox",
+                ));
+            }
             cmd.arg(url);
         }
     }
 
     cmd.spawn().map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_loopback_proxy_url;
+
+    #[test]
+    fn validate_loopback_proxy_url_accepts_loopback_and_strips_creds() {
+        assert_eq!(
+            validate_loopback_proxy_url("http://user:secret@127.0.0.1:17890"),
+            Some("http://127.0.0.1:17890".to_string())
+        );
+        assert_eq!(
+            validate_loopback_proxy_url("http://localhost:18200"),
+            Some("http://localhost:18200".to_string())
+        );
+        assert_eq!(validate_loopback_proxy_url("http://example.com:8080"), None);
+        assert_eq!(validate_loopback_proxy_url("127.0.0.1:17890"), None);
+    }
 }

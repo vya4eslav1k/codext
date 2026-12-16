@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::RwLock;
 
 use http::HeaderMap;
 use http::HeaderValue;
@@ -21,9 +22,31 @@ use crate::chatgpt_hosts::is_allowed_chatgpt_host;
 static SHARED_CHATGPT_CLOUDFLARE_COOKIE_STORE: LazyLock<Arc<ChatGptCloudflareCookieStore>> =
     LazyLock::new(|| Arc::new(ChatGptCloudflareCookieStore::default()));
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ChatGptCloudflareCookieStore {
-    jar: Jar,
+    jar: RwLock<Arc<Jar>>,
+}
+
+impl Default for ChatGptCloudflareCookieStore {
+    fn default() -> Self {
+        Self {
+            jar: RwLock::new(Arc::new(Jar::default())),
+        }
+    }
+}
+
+impl ChatGptCloudflareCookieStore {
+    fn clear(&self) {
+        if let Ok(mut guard) = self.jar.write() {
+            *guard = Arc::new(Jar::default());
+        }
+    }
+}
+
+/// Clears all process-global ChatGPT Cloudflare infrastructure cookies (e.g. on account switch
+/// or VPN generation change) so Account B never presents cookies bound to Account A's IP.
+pub fn clear_shared_cloudflare_cookies() {
+    SHARED_CHATGPT_CLOUDFLARE_COOKIE_STORE.clear();
 }
 
 pub(crate) struct ChatGptCookieStore {
@@ -56,12 +79,15 @@ impl CookieStore for ChatGptCloudflareCookieStore {
 
         let mut cloudflare_cookie_headers =
             cookie_headers.filter(|header| is_allowed_cloudflare_set_cookie_header(header));
-        self.jar.set_cookies(&mut cloudflare_cookie_headers, url);
+        if let Ok(guard) = self.jar.read() {
+            guard.set_cookies(&mut cloudflare_cookie_headers, url);
+        }
     }
 
     fn cookies(&self, url: &reqwest::Url) -> Option<HeaderValue> {
         if is_chatgpt_cookie_url(url) {
-            self.jar.cookies(url).and_then(only_cloudflare_cookies)
+            let jar = self.jar.read().ok().map(|g| Arc::clone(&*g))?;
+            jar.cookies(url).and_then(only_cloudflare_cookies)
         } else {
             None
         }

@@ -526,11 +526,24 @@ impl RouteAwareClientPool {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = io::Result<OutboundProxyRoute>>,
     {
-        // Hermetic VPN isolation: evict cached HTTP/2 & keep-alive clients (both default and
-        // rustls fallback caches) atomically under the cache mutex whenever the active session
-        // route or auth identity changes.
-        let current_gen = crate::session_vpn::current_effective_generation();
-        {
+        #[cfg(unix)]
+        let is_unix_socket = self.client_builder.unix_socket.is_some();
+        #[cfg(not(unix))]
+        let is_unix_socket = false;
+
+        // Hermetic VPN isolation: resolve route & effective VPN generation atomically inside
+        // `spawn_blocking`, then evict pooled clients (default + rustls) and Cloudflare cookies
+        // whenever the active session route or auth identity changed.
+        let (session_vpn_route, current_gen) = if is_unix_socket {
+            (None, 0)
+        } else {
+            crate::session_vpn::enforce_session_vpn_route_with_generation_async(
+                request_url.to_string(),
+            )
+            .await
+            .map_err(RouteAwareClientPoolError::Resolve)?
+        };
+        if !is_unix_socket {
             let mut cache = self.clients.lock().unwrap_or_else(|error| {
                 panic!("route-aware client cache lock should not be poisoned: {error}")
             });
@@ -540,21 +553,9 @@ impl RouteAwareClientPool {
                 if let Some(rustls_clients) = self.rustls_clients.as_ref() {
                     rustls_clients.clear();
                 }
+                crate::chatgpt_cloudflare_cookies::clear_shared_cloudflare_cookies();
             }
         }
-
-        #[cfg(unix)]
-        let is_unix_socket = self.client_builder.unix_socket.is_some();
-        #[cfg(not(unix))]
-        let is_unix_socket = false;
-
-        let session_vpn_route = if is_unix_socket {
-            None
-        } else {
-            crate::session_vpn::enforce_session_vpn_route_async(request_url.to_string())
-                .await
-                .map_err(RouteAwareClientPoolError::Resolve)?
-        };
         let route = if let Some(vpn_route) = session_vpn_route {
             vpn_route
         } else if self.direct_proxy || self.custom_ca_fallback == CustomCaFallback::LegacyDirect {
