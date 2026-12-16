@@ -185,7 +185,7 @@ impl AuthModeWidget {
             drop(state);
             self.request_frame.schedule_frame();
             tokio::task::spawn_blocking(move || {
-                let _ = webbrowser::open(&auth_url);
+                let _ = codex_login::open_clean_login_browser(&auth_url);
             });
         }
     }

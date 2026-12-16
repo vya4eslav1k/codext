@@ -197,6 +197,7 @@ impl HttpClientBuilder {
     ) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
         if http_client_factory.network_policy().is_managed()
             || http_client_factory.protects_sensitive_headers()
+            || crate::session_vpn::is_session_vpn_enabled()
         {
             return Ok(crate::RouteAwareClientPool::with_builder(
                 http_client_factory.clone(),

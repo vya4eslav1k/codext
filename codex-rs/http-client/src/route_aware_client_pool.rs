@@ -51,6 +51,25 @@ struct ClientBuildState {
     socket_identity: Option<(u64, u64, i64, i64)>,
 }
 
+struct ClientCacheState {
+    vpn_generation: u64,
+    clients: HashMap<OutboundProxyRoute, TransportClient>,
+}
+
+impl std::ops::Deref for ClientCacheState {
+    type Target = HashMap<OutboundProxyRoute, TransportClient>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.clients
+    }
+}
+
+impl std::ops::DerefMut for ClientCacheState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.clients
+    }
+}
+
 /// Reuses transport clients by resolved route while selecting a route for every request URL.
 ///
 /// Resolves the initial route from the complete input URL, before reqwest handles URL credentials.
@@ -64,7 +83,7 @@ pub struct RouteAwareClientPool {
     default_headers: HeaderMap,
     custom_ca_fallback: CustomCaFallback,
     direct_proxy: bool,
-    clients: Arc<Mutex<HashMap<OutboundProxyRoute, TransportClient>>>,
+    clients: Arc<Mutex<ClientCacheState>>,
     client_build: Arc<tokio::sync::Mutex<ClientBuildState>>,
     rustls_clients: Option<RustlsClientCache>,
 }
@@ -308,7 +327,10 @@ impl RouteAwareClientPool {
             default_headers,
             custom_ca_fallback: CustomCaFallback::Disabled,
             direct_proxy: false,
-            clients: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(ClientCacheState {
+                vpn_generation: crate::session_vpn::current_effective_generation(),
+                clients: HashMap::new(),
+            })),
             client_build: Arc::default(),
             rustls_clients: None,
         }
@@ -328,7 +350,10 @@ impl RouteAwareClientPool {
             pool.route_class,
             &route,
         )?;
-        pool.clients = Arc::new(Mutex::new(HashMap::from([(route, client)])));
+        pool.clients = Arc::new(Mutex::new(ClientCacheState {
+            vpn_generation: crate::session_vpn::current_effective_generation(),
+            clients: HashMap::from([(route, client)]),
+        }));
         Ok(pool)
     }
 
@@ -501,14 +526,44 @@ impl RouteAwareClientPool {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = io::Result<OutboundProxyRoute>>,
     {
-        let route =
-            if self.direct_proxy || self.custom_ca_fallback == CustomCaFallback::LegacyDirect {
-                OutboundProxyRoute::Direct
-            } else {
-                resolve_route(request_url.to_string())
-                    .await
-                    .map_err(RouteAwareClientPoolError::Resolve)?
-            };
+        // Hermetic VPN isolation: evict cached HTTP/2 & keep-alive clients (both default and
+        // rustls fallback caches) atomically under the cache mutex whenever the active session
+        // route or auth identity changes.
+        let current_gen = crate::session_vpn::current_effective_generation();
+        {
+            let mut cache = self.clients.lock().unwrap_or_else(|error| {
+                panic!("route-aware client cache lock should not be poisoned: {error}")
+            });
+            if cache.vpn_generation != current_gen {
+                cache.vpn_generation = current_gen;
+                cache.clients.clear();
+                if let Some(rustls_clients) = self.rustls_clients.as_ref() {
+                    rustls_clients.clear();
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        let is_unix_socket = self.client_builder.unix_socket.is_some();
+        #[cfg(not(unix))]
+        let is_unix_socket = false;
+
+        let session_vpn_route = if is_unix_socket {
+            None
+        } else {
+            crate::session_vpn::enforce_session_vpn_route_async(request_url.to_string())
+                .await
+                .map_err(RouteAwareClientPoolError::Resolve)?
+        };
+        let route = if let Some(vpn_route) = session_vpn_route {
+            vpn_route
+        } else if self.direct_proxy || self.custom_ca_fallback == CustomCaFallback::LegacyDirect {
+            OutboundProxyRoute::Direct
+        } else {
+            resolve_route(request_url.to_string())
+                .await
+                .map_err(RouteAwareClientPoolError::Resolve)?
+        };
         #[cfg(unix)]
         if let Some(path) = self.client_builder.unix_socket.clone() {
             // SSH can replace the listener while the old keep-alive connection stays
@@ -527,6 +582,7 @@ impl RouteAwareClientPool {
                         .unwrap_or_else(|error| {
                             panic!("route-aware client cache lock should not be poisoned: {error}")
                         })
+                        .clients
                         .clear();
                     build.socket_identity = identity;
                 }
@@ -542,23 +598,23 @@ impl RouteAwareClientPool {
             return Ok((route, client, SelectedTlsBackend::RustlsFallback));
         }
         {
-            let clients = match self.clients.lock() {
-                Ok(clients) => clients,
+            let cache = match self.clients.lock() {
+                Ok(cache) => cache,
                 Err(error) => {
                     panic!("route-aware client cache lock should not be poisoned: {error}")
                 }
             };
-            if let Some(client) = clients.get(&route) {
+            if let Some(client) = cache.clients.get(&route) {
                 return Ok((route, client.clone(), SelectedTlsBackend::TransportDefault));
             }
         }
 
         let build_permit = Arc::clone(&self.client_build).lock_owned().await;
         {
-            let clients = self.clients.lock().unwrap_or_else(|error| {
+            let cache = self.clients.lock().unwrap_or_else(|error| {
                 panic!("route-aware client cache lock should not be poisoned: {error}")
             });
-            if let Some(client) = clients.get(&route) {
+            if let Some(client) = cache.clients.get(&route) {
                 return Ok((route, client.clone(), SelectedTlsBackend::TransportDefault));
             }
         }
@@ -571,36 +627,46 @@ impl RouteAwareClientPool {
             let client = match (
                 pool.http_client_factory.outbound_proxy_policy(),
                 pool.custom_ca_fallback,
+                &build_route,
             ) {
-                (_, CustomCaFallback::LegacyDirect) => {
+                (_, _, OutboundProxyRoute::Proxy { .. }) => client_builder.build_for_resolved_route(
+                    &pool.http_client_factory,
+                    pool.route_class,
+                    &build_route,
+                ),
+                (_, CustomCaFallback::LegacyDirect, _) => {
                     Ok(client_builder.build_with_custom_ca_fallback(ProxyRouting::Direct))
                 }
-                (OutboundProxyPolicy::ReqwestDefault, CustomCaFallback::LegacyTransportDefault) => {
+                (OutboundProxyPolicy::ReqwestDefault, CustomCaFallback::LegacyTransportDefault, _) => {
                     Ok(
                         client_builder
                             .build_with_custom_ca_fallback(ProxyRouting::TransportDefault),
                     )
                 }
-                (OutboundProxyPolicy::ReqwestDefault, CustomCaFallback::Disabled)
-                | (OutboundProxyPolicy::RespectSystemProxy, CustomCaFallback::Disabled)
+                (OutboundProxyPolicy::ReqwestDefault, CustomCaFallback::Disabled, _)
+                | (OutboundProxyPolicy::RespectSystemProxy, CustomCaFallback::Disabled, _)
                 | (
                     OutboundProxyPolicy::RespectSystemProxy,
                     CustomCaFallback::LegacyTransportDefault,
+                    _,
                 ) => client_builder.build_for_resolved_route(
                     &pool.http_client_factory,
                     pool.route_class,
                     &build_route,
                 ),
             }?;
-            let mut clients = pool.clients.lock().unwrap_or_else(|error| {
+            let mut cache = pool.clients.lock().unwrap_or_else(|error| {
                 panic!("route-aware client cache lock should not be poisoned: {error}")
             });
-            if clients.len() >= MAX_CACHED_ROUTES
-                && let Some(route_to_evict) = clients.keys().next().cloned()
-            {
-                clients.remove(&route_to_evict);
+            // Only cache if the session VPN generation did not advance while building.
+            if cache.vpn_generation == current_gen {
+                if cache.clients.len() >= MAX_CACHED_ROUTES
+                    && let Some(route_to_evict) = cache.clients.keys().next().cloned()
+                {
+                    cache.clients.remove(&route_to_evict);
+                }
+                cache.clients.insert(build_route, client.clone());
             }
-            clients.insert(build_route, client.clone());
             Ok::<_, BuildRouteAwareHttpClientError>(client)
         })
         .await
@@ -614,7 +680,8 @@ impl RouteAwareClientPool {
                 == OutboundProxyPolicy::RespectSystemProxy
                 || self.http_client_factory.network_policy().is_managed()
                 || self.http_client_factory.protects_sensitive_headers()
-                || self.rustls_clients.is_some())
+                || self.rustls_clients.is_some()
+                || crate::session_vpn::is_session_vpn_enabled())
     }
 
     fn client_builder_for_route(&self) -> HttpClientBuilder {

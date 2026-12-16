@@ -182,7 +182,17 @@ impl RequestBuilder {
         match self.backend {
             HttpClientBackend::Routed(pool) => pool.send(self.request?).await,
             HttpClientBackend::Direct(client) => {
-                Ok(client.execute(self.request?.build(&client)?).await?.into())
+                let draft = self.request?;
+                let req_url = draft.request.url().as_str();
+                if crate::session_vpn::is_session_vpn_enabled()
+                    && !crate::session_vpn::is_loopback_destination(req_url)
+                {
+                    return Err(HttpError::Build(
+                        "Hermetic VPN isolation blocked direct HTTP client egress; use a route-aware client"
+                            .to_string(),
+                    ));
+                }
+                Ok(client.execute(draft.build(&client)?).await?.into())
             }
         }
     }

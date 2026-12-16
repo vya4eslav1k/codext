@@ -112,6 +112,15 @@ impl ReqwestTransport {
                     .await
                     .map_err(Self::map_route_aware_error),
                 HttpClientBackend::Direct(client) => {
+                    let req_url = request.request.url().as_str();
+                    if crate::session_vpn::is_session_vpn_enabled()
+                        && !crate::session_vpn::is_loopback_destination(req_url)
+                    {
+                        return Err(TransportError::Build(
+                            "Hermetic VPN isolation blocked direct HTTP transport egress; use a route-aware pool"
+                                .to_string(),
+                        ));
+                    }
                     let mut request = request
                         .build(client)
                         .map_err(|error| Self::map_error(error.into()))?;

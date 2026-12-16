@@ -45,12 +45,15 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_rustls_provider::ensure_rustls_crypto_provider;
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncRead;
+use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_tungstenite::MaybeTlsStream;
+use tokio_tungstenite::client_async_tls_with_config;
 use tokio_tungstenite::client_async_with_config;
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Error as TungsteniteError;
@@ -778,28 +781,139 @@ async fn connect_websocket_endpoint(
 
     ensure_rustls_crypto_provider();
     let websocket_config = remote_websocket_config();
-    let stream = timeout(
-        CONNECT_TIMEOUT,
-        connect_async_with_config(
-            request,
-            Some(websocket_config),
-            /*disable_nagle*/ false,
-        ),
-    )
-    .await
-    .map_err(|_| {
-        IoError::new(
-            ErrorKind::TimedOut,
-            format!("timed out connecting to remote app server at `{websocket_url}`"),
+    let vpn_route =
+        codex_http_client::enforce_session_vpn_route_async(url.as_str().to_string()).await?;
+    let stream = if let Some(codex_http_client::OutboundProxyRoute::Proxy { url: proxy_url, .. }) =
+        vpn_route
+    {
+        timeout(
+            CONNECT_TIMEOUT,
+            connect_websocket_via_http_proxy(request, &url, &proxy_url, websocket_config),
         )
-    })?
-    .map_err(|err| {
-        IoError::other(format!(
-            "failed to connect to remote app server at `{websocket_url}`: {err}"
-        ))
-    })?;
+        .await
+        .map_err(|_| {
+            IoError::new(
+                ErrorKind::TimedOut,
+                format!("timed out connecting to remote app server at `{websocket_url}`"),
+            )
+        })??
+    } else {
+        timeout(
+            CONNECT_TIMEOUT,
+            connect_async_with_config(
+                request,
+                Some(websocket_config),
+                /*disable_nagle*/ false,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            IoError::new(
+                ErrorKind::TimedOut,
+                format!("timed out connecting to remote app server at `{websocket_url}`"),
+            )
+        })?
+        .map_err(|err| {
+            IoError::other(format!(
+                "failed to connect to remote app server at `{websocket_url}`: {err}"
+            ))
+        })?
+    };
 
     Ok((websocket_url, stream))
+}
+
+async fn connect_websocket_via_http_proxy(
+    request: Request,
+    target_url: &Url,
+    proxy_url: &str,
+    websocket_config: WebSocketConfig,
+) -> IoResult<WebSocketHandshake<MaybeTlsStream<TcpStream>>> {
+    let proxy = Url::parse(proxy_url).map_err(|err| {
+        IoError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid VPN gateway proxy URL: {err}"),
+        )
+    })?;
+    let proxy_host = proxy
+        .host_str()
+        .ok_or_else(|| IoError::new(ErrorKind::InvalidInput, "VPN gateway proxy URL missing host"))?;
+    let proxy_port = proxy.port_or_known_default().ok_or_else(|| {
+        IoError::new(ErrorKind::InvalidInput, "VPN gateway proxy URL missing port")
+    })?;
+    let target_host = target_url
+        .host_str()
+        .ok_or_else(|| IoError::new(ErrorKind::InvalidInput, "websocket URL missing host"))?;
+    let target_port = target_url.port_or_known_default().unwrap_or(443);
+    let authority = if target_host.contains(':') && !target_host.starts_with('[') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+
+    let mut tcp = TcpStream::connect((proxy_host, proxy_port)).await?;
+    let mut connect_req = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
+    );
+    if !proxy.username().is_empty() {
+        let creds = format!(
+            "{}:{}",
+            proxy.username(),
+            proxy.password().unwrap_or_default()
+        );
+        connect_req.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            encode_basic_auth(creds.as_bytes())
+        ));
+    }
+    connect_req.push_str("\r\n");
+    tcp.write_all(connect_req.as_bytes()).await?;
+
+    let mut resp = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while resp.len() < 8192 {
+        let n = tcp.read(&mut byte).await?;
+        if n == 0 {
+            return Err(IoError::new(
+                ErrorKind::UnexpectedEof,
+                "VPN gateway proxy closed connection during HTTP CONNECT",
+            ));
+        }
+        resp.push(byte[0]);
+        if resp.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let header_str = String::from_utf8_lossy(&resp);
+    let first_line = header_str.lines().next().unwrap_or_default();
+    if !first_line.contains(" 200") {
+        return Err(IoError::new(
+            ErrorKind::PermissionDenied,
+            format!("VPN gateway proxy rejected CONNECT ({first_line})"),
+        ));
+    }
+
+    client_async_tls_with_config(request, tcp, Some(websocket_config), None)
+        .await
+        .map_err(|err| IoError::other(format!("failed to connect via VPN gateway proxy: {err}")))
+}
+
+fn encode_basic_auth(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if i + 1 < input.len() { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if i + 2 < input.len() { TABLE[(n & 63) as usize] as char } else { '=' });
+        i += 3;
+    }
+    out
 }
 
 async fn connect_unix_socket_endpoint(
