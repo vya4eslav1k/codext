@@ -312,7 +312,7 @@ pub(super) fn fields(path: &str) -> &'static str {
             notifications pet pet_anchor presets question_esc_back raw_output_mode rendering resume_cwd
             right_click_paste screen_reader_detection_done session_picker_view show_server_version_notice
             show_tooltips sidebar_width_percent status_line status_line_provider status_line_use_colors
-            terminal_resize_reflow_max_rows terminal_title theme vim_mode_default whimsy",
+            terminal_resize_reflow_max_rows terminal_title theme usage_limit_resume_prompt vim_mode_default whimsy",
         "tui.effects" => "effort progress shimmer starfield title welcome",
         "tui.keymap" => "agents approval chat composer editor global list pager vim_normal vim_operator vim_search
             vim_text_object",

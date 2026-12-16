@@ -250,6 +250,9 @@ impl HttpClientFactory {
     }
 
     pub fn allows_system_proxy_fallback(&self) -> bool {
+        if crate::session_vpn::is_session_vpn_enabled() {
+            return false;
+        }
         self.system_proxy_fallback
             && self.outbound_proxy_policy == OutboundProxyPolicy::ReqwestDefault
     }
@@ -279,6 +282,9 @@ impl HttpClientFactory {
     /// to a direct route. Ordered PAC candidates are collapsed to one route on Windows and macOS;
     /// later proxy or `DIRECT` candidates are not retried after a connection failure.
     pub fn resolve_proxy_route(&self, request_url: &str) -> OutboundProxyRoute {
+        if let Some(vpn_route) = crate::session_vpn::resolve_session_vpn_route_sync(request_url) {
+            return vpn_route;
+        }
         resolve_proxy_route(
             &ProcessEnv,
             request_url,
@@ -292,6 +298,11 @@ impl HttpClientFactory {
         &self,
         request_url: String,
     ) -> io::Result<OutboundProxyRoute> {
+        if let Some(vpn_route) =
+            crate::session_vpn::enforce_session_vpn_route_async(request_url.clone()).await?
+        {
+            return Ok(vpn_route);
+        }
         if matches!(
             self.outbound_proxy_policy,
             OutboundProxyPolicy::ReqwestDefault

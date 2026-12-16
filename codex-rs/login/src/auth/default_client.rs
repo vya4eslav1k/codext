@@ -215,7 +215,17 @@ fn sanitize_user_agent(candidate: String, fallback: &str) -> String {
 /// This supported default path preserves the transport's existing proxy behavior and does not opt into
 /// Codex's route-aware system/PAC resolution.
 pub fn create_client() -> HttpClient {
-    build_default_client(default_http_client_builder())
+    let builder = default_http_client_builder();
+    if codex_http_client::is_session_vpn_enabled() {
+        return RouteAwareClientPool::with_builder(
+            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+            ClientRouteClass::Other,
+            builder,
+        )
+        .with_legacy_custom_ca_fallback()
+        .into_client();
+    }
+    build_default_client(builder)
 }
 
 /// Creates an API client retaining managed policy, ChatGPT cookies, and no request diagnostics.
@@ -225,6 +235,7 @@ pub fn create_client_with_chatgpt_cookies(http_client_factory: &HttpClientFactor
         .without_request_logging();
     if !http_client_factory.network_policy().is_managed()
         && !http_client_factory.protects_sensitive_headers()
+        && !codex_http_client::is_session_vpn_enabled()
     {
         return build_default_client(builder);
     }
@@ -249,7 +260,17 @@ pub fn create_client_with_chatgpt_cookies(http_client_factory: &HttpClientFactor
 /// This preserves the default client's legacy custom-CA fallback and transport proxy behavior while
 /// avoiding diagnostics that could expose credentials embedded in request URLs or headers.
 pub fn create_client_without_request_logging() -> HttpClient {
-    build_default_client(default_http_client_builder().without_request_logging())
+    let builder = default_http_client_builder().without_request_logging();
+    if codex_http_client::is_session_vpn_enabled() {
+        return RouteAwareClientPool::with_builder(
+            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+            ClientRouteClass::Other,
+            builder,
+        )
+        .with_legacy_custom_ca_fallback()
+        .into_client();
+    }
+    build_default_client(builder)
 }
 
 /// Builds the default Codex HTTP client for a concrete outbound route.
@@ -288,6 +309,7 @@ fn create_client_for_route_with_builder(
     if http_client_factory.network_policy().is_managed()
         || http_client_factory.protects_sensitive_headers()
         || !legacy_fallback
+        || codex_http_client::is_session_vpn_enabled()
     {
         let mut pool = codex_http_client::RouteAwareClientPool::with_builder(
             http_client_factory.clone(),
@@ -421,6 +443,7 @@ pub async fn create_transport_for_routes_async(
         if redirect_policy == ClientRedirectPolicy::Default
             && !http_client_factory.network_policy().is_managed()
             && !http_client_factory.protects_sensitive_headers()
+            && !codex_http_client::is_session_vpn_enabled()
             && (transport_default_proxy || sandboxed)
         {
             return ReqwestTransport::from_http_client(create_client());

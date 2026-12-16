@@ -583,6 +583,7 @@ pub(super) async fn handle_auth_reload_status(
     match status {
         AuthReloadStatus::Reloaded { changed } => {
             if changed {
+                codex_http_client::bump_session_vpn_generation();
                 let invalidated_thread_count = thread_manager
                     .invalidate_model_transport_caches()
                     .await;

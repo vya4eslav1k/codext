@@ -8,6 +8,7 @@ pub use auth::WorkspaceRoutingResolver;
 pub use auth::WorkspaceRoutingSession;
 
 mod callback_params;
+mod clean_browser;
 mod credential_export;
 mod device_code_auth;
 mod oauth;
@@ -20,6 +21,7 @@ mod success_page;
 
 pub use callback_params::LoginCallbackResult;
 pub use callback_params::LoginOnboardingEntrypoint;
+pub use clean_browser::open_clean_login_browser;
 pub use codex_config::types::AuthCredentialsStoreMode;
 pub use codex_http_client::BuildCustomCaTransportError as BuildLoginHttpClientError;
 pub use device_code_auth::DeviceCode;

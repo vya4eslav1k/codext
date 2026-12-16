@@ -85,22 +85,32 @@ pub(crate) async fn connect(
             url,
             no_proxy: Some(_),
         } => {
-            // Let Tungstenite apply its complete NO_PROXY semantics. Its environment parser does
-            // not accept HTTPS proxy URLs, but that error occurs only after it decides the target
-            // is not bypassed, so retry that case through the explicit TLS-to-proxy path below.
-            match connect_async_tls_with_config(
-                request.clone(),
-                Some(config),
-                disable_nagle,
-                tls_config.clone().map(Connector::Rustls),
-            )
-            .await
-            {
-                Ok((stream, response)) => {
-                    return Ok((ConnectionInner::Left(stream), response));
+            // Only delegate to Tungstenite's environment-driven proxy lookup when the process
+            // actually has an explicit proxy environment variable set; otherwise Tungstenite
+            // would ignore `url` and open a direct TCP connection.
+            let has_env_proxy = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
+            if !has_env_proxy {
+                Some(url)
+            } else {
+                // Let Tungstenite apply its complete NO_PROXY semantics. Its environment parser does
+                // not accept HTTPS proxy URLs, but that error occurs only after it decides the target
+                // is not bypassed, so retry that case through the explicit TLS-to-proxy path below.
+                match connect_async_tls_with_config(
+                    request.clone(),
+                    Some(config),
+                    disable_nagle,
+                    tls_config.clone().map(Connector::Rustls),
+                )
+                .await
+                {
+                    Ok((stream, response)) => {
+                        return Ok((ConnectionInner::Left(stream), response));
+                    }
+                    Err(WebSocketError::Url(UrlError::UnsupportedProxyScheme)) => Some(url),
+                    Err(error) => return Err(error),
                 }
-                Err(WebSocketError::Url(UrlError::UnsupportedProxyScheme)) => Some(url),
-                Err(error) => return Err(error),
             }
         }
     };

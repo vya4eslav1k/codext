@@ -35,6 +35,15 @@ struct DestinationRoute {
 }
 
 impl RustlsClientCache {
+    pub(crate) fn clear(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.destinations.clear();
+        state.clients.clear();
+    }
+
     pub(crate) fn requires_rustls(&self, url: &reqwest::Url, route: &OutboundProxyRoute) -> bool {
         let Some(destination) = DestinationRoute::new(url, route) else {
             return false;

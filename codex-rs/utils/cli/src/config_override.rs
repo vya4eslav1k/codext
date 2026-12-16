@@ -381,4 +381,16 @@ mod tests {
         assert_eq!(tbl.get("a").unwrap().as_integer(), Some(1));
         assert_eq!(tbl.get("b").unwrap().as_integer(), Some(2));
     }
+
+    #[test]
+    fn accepts_tui_usage_limit_resume_prompt_override() {
+        let overrides = CliConfigOverrides {
+            raw_overrides: vec![r#"tui.usage_limit_resume_prompt="""#.to_string()],
+        };
+        let parsed = overrides
+            .parse_overrides()
+            .expect("tui.usage_limit_resume_prompt should be accepted by -c/--config");
+        assert_eq!(parsed[0].0.as_str(), "tui.usage_limit_resume_prompt");
+        assert_eq!(parsed[0].1.as_str(), Some(""));
+    }
 }

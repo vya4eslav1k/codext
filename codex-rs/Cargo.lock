@@ -2378,6 +2378,7 @@ name = "codex-app-server-remote-client"
 version = "0.177.4"
 dependencies = [
  "codex-app-server-protocol",
+ "codex-http-client",
  "codex-uds",
  "codex-utils-absolute-path",
  "codex-utils-rustls-provider",

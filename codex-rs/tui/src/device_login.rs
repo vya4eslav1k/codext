@@ -66,7 +66,7 @@ pub(crate) async fn config_server_login_method(
         ConfigServerLoginMethod::DeviceCode {
             browser_fallback: Some(|url| {
                 println!("{}", codex_cloud_config::config_server_sign_in_message(url));
-                let _ = webbrowser::open(url);
+                let _ = codex_login::open_clean_login_browser(url);
             }),
             present: |prompt| {
                 println!(
